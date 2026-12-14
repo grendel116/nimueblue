@@ -537,17 +537,18 @@ export function mergeAlbumWithDownloads(
   for (const [idx, ot] of onlineTracks.entries()) {
     const st = pairedByOnlineIdx.get(idx);
     if (st) {
+      const hasLocalFile = Boolean(st.url);
       const localUrl = st.url || ot.audio?.url || ot.url || "";
       const dur = st.duration || ot.audio?.duration || ot.duration;
       const inheritedArtist = resolvedArtist || st.artist || ot.artist;
       mergedTracks.push({
         ...ot,
-        id: st.id,
+        id: hasLocalFile ? st.id : ot.id,
         title: st.title || cleanTrackTitle(ot.title) || ot.title,
         artist: inheritedArtist,
         trackArtists: undefined,
-        isPreview: false,
-        headers: {},
+        isPreview: hasLocalFile ? false : ot.isPreview,
+        headers: hasLocalFile ? {} : ot.headers,
         order: st.order ?? ot.order ?? idx + 1,
         url: localUrl,
         duration: dur,

@@ -363,3 +363,255 @@ describe("player queue", () => {
     }
   });
 });
+
+describe("web audio shim and stream URL resolution", () => {
+  test("resolveStreamUrl routes mirlo.space and api.mirlo.space through API_ROOT on web", () => {
+    jest.isolateModules(() => {
+      const { Platform } = require("react-native");
+      const origPlatform = Platform.OS;
+      const origApiKey = process.env.EXPO_PUBLIC_API_KEY;
+      Object.defineProperty(Platform, "OS", { value: "web", configurable: true });
+      delete process.env.EXPO_PUBLIC_API_KEY;
+      try {
+        const { API_ROOT } = require("@/constants/api-root");
+        const { resolveStreamUrl, toPlayerTrack } = require("@/state/player/trackUtils");
+        expect(resolveStreamUrl("https://mirlo.space/v1/tracks/42/stream/playlist.m3u8")).toBe(
+          "https://nimueblue-share.nimueblue.workers.dev/mirlo/v1/tracks/42/stream/playlist.m3u8",
+        );
+        expect(resolveStreamUrl("https://api.mirlo.space/v1/tracks/42/stream/playlist.m3u8")).toBe(
+          "https://nimueblue-share.nimueblue.workers.dev/mirlo/v1/tracks/42/stream/playlist.m3u8",
+        );
+        expect(resolveStreamUrl("/v1/tracks/42/stream/playlist.m3u8")).toBe(
+          "https://nimueblue-share.nimueblue.workers.dev/mirlo/v1/tracks/42/stream/playlist.m3u8",
+        );
+        expect(resolveStreamUrl("https://faircamp.example/audio/1.opus")).toBe(
+          "https://faircamp.example/audio/1.opus",
+        );
+        expect(
+          toPlayerTrack({
+            id: 40852,
+            title: "Chorus Song",
+            url: "https://mirlo.space/v1/tracks/40852/stream/external/playlist.m3u8",
+          }).url,
+        ).toBe(`${API_ROOT}/v1/tracks/40852/stream/playlist.m3u8`);
+      } finally {
+        Object.defineProperty(Platform, "OS", { value: origPlatform, configurable: true });
+        if (origApiKey === undefined) {
+          delete process.env.EXPO_PUBLIC_API_KEY;
+        } else {
+          process.env.EXPO_PUBLIC_API_KEY = origApiKey;
+        }
+      }
+    });
+  });
+
+  test("ignores browser pause events queued during setQueue + play and skip + play", async () => {
+    const prevAudio = (globalThis as any).Audio;
+    const instances: any[] = [];
+
+    class EventFakeAudio {
+      src = "";
+      paused = true;
+      ended = false;
+      currentTime = 0;
+      duration = 0;
+      private handlers = new Map<string, Set<() => void>>();
+
+      constructor() {
+        instances.push(this);
+      }
+
+      addEventListener(type: string, fn: () => void) {
+        if (!this.handlers.has(type)) this.handlers.set(type, new Set());
+        this.handlers.get(type)!.add(fn);
+      }
+
+      removeEventListener(type: string, fn: () => void) {
+        this.handlers.get(type)?.delete(fn);
+      }
+
+      emit(type: string) {
+        this.handlers.get(type)?.forEach((fn) => fn());
+      }
+
+      removeAttribute(attr: string) {
+        if (attr === "src") this.src = "";
+      }
+
+      pause() {
+        this.paused = true;
+        // Browsers dispatch "pause" asynchronously on the next task
+        setTimeout(() => this.emit("pause"), 0);
+      }
+
+      play() {
+        this.paused = false;
+        setTimeout(() => {
+          this.emit("play");
+          this.emit("playing");
+        }, 0);
+        return Promise.resolve();
+      }
+
+      canPlayType() {
+        return "";
+      }
+    }
+
+    (globalThis as any).Audio = EventFakeAudio;
+    try {
+      let Shim: any;
+      let StateEnum: any;
+      jest.isolateModules(() => {
+        const mod = require("../shims/react-native-track-player.web");
+        Shim = mod.default;
+        StateEnum = mod.State;
+      });
+
+      await Shim.setupPlayer();
+      await Shim.setQueue([
+        { url: "https://example.com/1.mp3", title: "One" },
+        { url: "https://example.com/2.mp3", title: "Two" },
+      ]);
+      await Shim.play();
+
+      // Even before "playing" arrives, state is Loading rather than Paused
+      expect((await Shim.getPlaybackState()).state).toBe(StateEnum.Loading);
+
+      // Flush the queued async "pause" from setQueue and the "play"/"playing" events
+      await new Promise((r) => setTimeout(r, 15));
+      expect(instances[0].src).toBe("https://example.com/1.mp3");
+      expect(instances[0].paused).toBe(false);
+      expect((await Shim.getPlaybackState()).state).toBe(StateEnum.Playing);
+
+      // Pause, then skip to track 2 and call play (as syncPlayer(true) does)
+      await Shim.pause();
+      await new Promise((r) => setTimeout(r, 15));
+      expect((await Shim.getPlaybackState()).state).toBe(StateEnum.Paused);
+
+      await Shim.skip(1);
+      await Shim.play();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(instances[0].src).toBe("https://example.com/2.mp3");
+      expect(instances[0].paused).toBe(false);
+      expect((await Shim.getPlaybackState()).state).toBe(StateEnum.Playing);
+    } finally {
+      (globalThis as any).Audio = prevAudio;
+    }
+  });
+
+  test("passes track headers to Hls xhrSetup and starts playback on MANIFEST_PARSED", async () => {
+    const prevAudio = (globalThis as any).Audio;
+    const audioInstances: any[] = [];
+    const hlsInstances: any[] = [];
+
+    class EventFakeAudio {
+      src = "";
+      paused = true;
+      ended = false;
+      currentTime = 0;
+      duration = 0;
+      private handlers = new Map<string, Set<() => void>>();
+
+      constructor() {
+        audioInstances.push(this);
+      }
+      addEventListener(type: string, fn: () => void) {
+        if (!this.handlers.has(type)) this.handlers.set(type, new Set());
+        this.handlers.get(type)!.add(fn);
+      }
+      removeEventListener(type: string, fn: () => void) {
+        this.handlers.get(type)?.delete(fn);
+      }
+      emit(type: string) {
+        this.handlers.get(type)?.forEach((fn) => fn());
+      }
+      removeAttribute() {}
+      pause() {
+        this.paused = true;
+        setTimeout(() => this.emit("pause"), 0);
+      }
+      play() {
+        this.paused = false;
+        this.emit("play");
+        this.emit("playing");
+        return Promise.resolve();
+      }
+      canPlayType() {
+        return "";
+      }
+    }
+
+    (globalThis as any).Audio = EventFakeAudio;
+    try {
+      let Shim: any;
+      let StateEnum: any;
+      jest.isolateModules(() => {
+        class MockHls {
+          static isSupported = () => true;
+          static Events = { MANIFEST_PARSED: "hlsManifestParsed", ERROR: "hlsError" };
+          static ErrorTypes = { NETWORK_ERROR: "networkError", MEDIA_ERROR: "mediaError" };
+          config: any;
+          listeners = new Map<string, (...args: any[]) => void>();
+          loadedSource = "";
+          constructor(config: any) {
+            this.config = config;
+            hlsInstances.push(this);
+          }
+          loadSource(url: string) {
+            this.loadedSource = url;
+          }
+          attachMedia() {}
+          on(event: string, fn: (...args: any[]) => void) {
+            this.listeners.set(event, fn);
+          }
+          startLoad() {}
+          stopLoad() {}
+          recoverMediaError() {}
+          destroy() {}
+        }
+
+        jest.doMock("hls.js/dist/hls.min.js", () => ({
+          __esModule: true,
+          default: MockHls,
+        }));
+        const mod = require("../shims/react-native-track-player.web");
+        Shim = mod.default;
+        StateEnum = mod.State;
+      });
+
+      await Shim.setupPlayer();
+      await Shim.setQueue([
+        {
+          url: "https://nimueblue-share.nimueblue.workers.dev/mirlo/v1/tracks/27376/stream/external/playlist.m3u8",
+          title: "External Track",
+          headers: {
+            "mirlo-api-key": "",
+            "social-music-userid": "listener-uuid-123",
+          },
+        },
+      ]);
+      await Shim.play();
+
+      // Flush the async "pause" from setQueue while HLS manifest is still loading
+      await new Promise((r) => setTimeout(r, 15));
+      expect((await Shim.getPlaybackState()).state).toBe(StateEnum.Loading);
+
+      expect(hlsInstances).toHaveLength(1);
+      const xhrSetup = hlsInstances[0].config?.xhrSetup;
+      expect(typeof xhrSetup).toBe("function");
+      const setRequestHeader = jest.fn();
+      xhrSetup({ setRequestHeader });
+      expect(setRequestHeader).toHaveBeenCalledTimes(1);
+      expect(setRequestHeader).toHaveBeenCalledWith("social-music-userid", "listener-uuid-123");
+
+      // Fire MANIFEST_PARSED after the queued pause was ignored
+      hlsInstances[0].listeners.get("hlsManifestParsed")();
+      expect(audioInstances[0].paused).toBe(false);
+      expect((await Shim.getPlaybackState()).state).toBe(StateEnum.Playing);
+    } finally {
+      jest.dontMock("hls.js/dist/hls.min.js");
+      (globalThis as any).Audio = prevAudio;
+    }
+  });
+});

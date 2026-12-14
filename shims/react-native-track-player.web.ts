@@ -73,7 +73,9 @@ let queue: any[] = [];
 let activeIndex = 0;
 let currentState: State = State.None;
 let shouldPlay = false;
+let isLoadingSource = false;
 let loadedUrl = "";
+let loadSeq = 0;
 let repeatMode: RepeatMode = RepeatMode.Off;
 const listeners = new Set<(event: any) => void>();
 let audioElement: HTMLAudioElement | null = null;
@@ -134,6 +136,31 @@ function emit(type: Event, data: any = {}) {
   });
 }
 
+function playAudioElement(audio: HTMLAudioElement, seq: number) {
+  audio.play().catch((err) => {
+    if (seq !== loadSeq || !shouldPlay) return;
+    if (err?.name === "AbortError") return;
+    isLoadingSource = false;
+    shouldPlay = false;
+    if (err?.name === "NotAllowedError") {
+      setPlaybackState(State.Paused);
+      return;
+    }
+    setPlaybackState(State.Error);
+    emit(Event.PlaybackError, {
+      message: err instanceof Error ? err.message : String(err || "Audio playback failed"),
+    });
+  });
+}
+
+function normalizeHeaders(headers?: Record<string, unknown>): [string, string][] {
+  if (!headers || typeof headers !== "object") return [];
+  return Object.entries(headers).filter(
+    (entry): entry is [string, string] =>
+      typeof entry[1] === "string" && entry[1].length > 0,
+  );
+}
+
 function getAudio(): HTMLAudioElement | null {
   if (typeof window === "undefined") return null;
   if (!audioElement) {
@@ -143,33 +170,46 @@ function getAudio(): HTMLAudioElement | null {
         audioElement?.pause();
         return;
       }
-      setPlaybackState(State.Playing);
+      if (!isLoadingSource) {
+        setPlaybackState(State.Playing);
+      }
     });
     audioElement.addEventListener("playing", () => {
       if (!shouldPlay) {
         audioElement?.pause();
         return;
       }
+      isLoadingSource = false;
       setPlaybackState(State.Playing);
     });
     audioElement.addEventListener("pause", () => {
       if (audioElement && audioElement.ended) return;
-      if (!shouldPlay || currentState !== State.Loading) {
-        shouldPlay = false;
-        setPlaybackState(State.Paused);
-      }
+      if (isLoadingSource || currentState === State.Loading) return;
+      shouldPlay = false;
+      setPlaybackState(State.Paused);
+    });
+    audioElement.addEventListener("error", () => {
+      if (!loadedUrl) return;
+      isLoadingSource = false;
+      shouldPlay = false;
+      setPlaybackState(State.Error);
+      emit(Event.PlaybackError, {
+        message: audioElement?.error?.message || "Audio playback error",
+        code: audioElement?.error?.code,
+      });
     });
     audioElement.addEventListener("ended", () => {
       if (repeatMode === RepeatMode.Track && audioElement) {
         audioElement.currentTime = 0;
         shouldPlay = true;
-        audioElement.play().catch(() => {});
+        playAudioElement(audioElement, loadSeq);
       } else if (activeIndex < queue.length - 1) {
         TrackPlayer.skipToNext();
       } else if (repeatMode === RepeatMode.Queue && queue.length > 0) {
         TrackPlayer.skip(0);
       } else {
         shouldPlay = false;
+        isLoadingSource = false;
         setPlaybackState(State.Ended);
         emit(Event.PlaybackQueueEnded);
       }
@@ -193,10 +233,24 @@ function destroyHls() {
   }
 }
 
-function loadAudioSource(audio: HTMLAudioElement, url: string, autoPlay: boolean) {
+function loadAudioSource(
+  audio: HTMLAudioElement,
+  url: string,
+  autoPlay: boolean,
+  headers?: Record<string, string>,
+) {
+  const seq = ++loadSeq;
+  if (autoPlay && url) {
+    isLoadingSource = true;
+    shouldPlay = true;
+    setPlaybackState(State.Loading);
+  } else {
+    isLoadingSource = false;
+    shouldPlay = autoPlay;
+  }
+
   destroyHls();
   loadedUrl = url;
-  shouldPlay = autoPlay;
 
   if (!url) {
     audio.pause();
@@ -208,15 +262,26 @@ function loadAudioSource(audio: HTMLAudioElement, url: string, autoPlay: boolean
 
   if (isHls) {
     if (Hls.isSupported()) {
+      const headerEntries = normalizeHeaders(headers);
       const instance = new Hls({
         enableWorker: true,
+        ...(headerEntries.length > 0
+          ? {
+              xhrSetup: (xhr) => {
+                for (const [key, value] of headerEntries) {
+                  xhr.setRequestHeader(key, value);
+                }
+              },
+            }
+          : {}),
       });
+      let networkRetries = 0;
       hlsInstance = instance;
       instance.loadSource(url);
       instance.attachMedia(audio);
       instance.on(Hls.Events.MANIFEST_PARSED, () => {
         if (hlsInstance === instance && shouldPlay) {
-          audio.play().catch(() => {});
+          playAudioElement(audio, seq);
         }
       });
       instance.on(Hls.Events.ERROR, (_event, data) => {
@@ -224,7 +289,18 @@ function loadAudioSource(audio: HTMLAudioElement, url: string, autoPlay: boolean
         if (data.fatal) {
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR:
-              if (shouldPlay) instance.startLoad();
+              if (shouldPlay && networkRetries < 1) {
+                networkRetries += 1;
+                instance.startLoad();
+              } else {
+                isLoadingSource = false;
+                shouldPlay = false;
+                setPlaybackState(State.Error);
+                emit(Event.PlaybackError, {
+                  message: data.details || "HLS network error",
+                  code: data.response?.code,
+                });
+              }
               break;
             case Hls.ErrorTypes.MEDIA_ERROR:
               instance.recoverMediaError();
@@ -233,7 +309,7 @@ function loadAudioSource(audio: HTMLAudioElement, url: string, autoPlay: boolean
               destroyHls();
               audio.src = url;
               if (shouldPlay) {
-                audio.play().catch(() => {});
+                playAudioElement(audio, seq);
               }
               break;
           }
@@ -243,7 +319,7 @@ function loadAudioSource(audio: HTMLAudioElement, url: string, autoPlay: boolean
     } else if (audio.canPlayType("application/vnd.apple.mpegurl")) {
       audio.src = url;
       if (shouldPlay) {
-        audio.play().catch(() => {});
+        playAudioElement(audio, seq);
       }
       return;
     }
@@ -251,7 +327,7 @@ function loadAudioSource(audio: HTMLAudioElement, url: string, autoPlay: boolean
 
   audio.src = url;
   if (shouldPlay) {
-    audio.play().catch(() => {});
+    playAudioElement(audio, seq);
   }
 }
 
@@ -275,9 +351,12 @@ const TrackPlayer = {
     return { remove: () => listeners.delete(forType) };
   },
   setQueue: async (newQueue: any[]) => {
+    loadSeq += 1;
     queue = [...newQueue];
     activeIndex = 0;
     loadedUrl = "";
+    isLoadingSource = false;
+    shouldPlay = false;
     destroyHls();
     const audio = getAudio();
     if (audio) {
@@ -291,10 +370,12 @@ const TrackPlayer = {
   },
   getQueue: async () => [...queue],
   reset: async () => {
+    loadSeq += 1;
     queue = [];
     activeIndex = 0;
     loadedUrl = "";
     shouldPlay = false;
+    isLoadingSource = false;
     destroyHls();
     const audio = getAudio();
     if (audio) {
@@ -348,8 +429,17 @@ const TrackPlayer = {
       const track = queue[activeIndex];
       emit(Event.PlaybackActiveTrackChanged, { track, index });
       const audio = getAudio();
-      if (audio && track?.url) {
-        loadAudioSource(audio, track.url, shouldPlay);
+      if (shouldPlay && audio && track?.url) {
+        loadAudioSource(audio, track.url, true, track.headers);
+      } else {
+        loadSeq += 1;
+        loadedUrl = "";
+        isLoadingSource = false;
+        destroyHls();
+        if (audio) {
+          audio.pause();
+          audio.removeAttribute("src");
+        }
       }
     }
     return undefined;
@@ -358,7 +448,6 @@ const TrackPlayer = {
     if (activeIndex < queue.length - 1) {
       shouldPlay = true;
       await TrackPlayer.skip(activeIndex + 1);
-      setPlaybackState(State.Playing);
     }
     return undefined;
   },
@@ -366,28 +455,35 @@ const TrackPlayer = {
     if (activeIndex > 0) {
       shouldPlay = true;
       await TrackPlayer.skip(activeIndex - 1);
-      setPlaybackState(State.Playing);
     }
     return undefined;
   },
   play: async () => {
     shouldPlay = true;
-    setPlaybackState(State.Playing);
     const audio = getAudio();
     if (audio) {
-      const targetUrl = queue[activeIndex]?.url || "";
+      const activeTrack = queue[activeIndex];
+      const targetUrl = activeTrack?.url || "";
       if (targetUrl && loadedUrl !== targetUrl) {
-        loadAudioSource(audio, targetUrl, true);
+        loadAudioSource(audio, targetUrl, true, activeTrack?.headers);
+      } else if (isLoadingSource || currentState === State.Loading) {
+        // Source is already loading with autoPlay enabled.
       } else if (hlsInstance) {
+        setPlaybackState(State.Playing);
         hlsInstance.startLoad();
-        await audio.play().catch(() => {});
+        playAudioElement(audio, loadSeq);
       } else if (audio.src) {
-        await audio.play().catch(() => {});
+        setPlaybackState(State.Playing);
+        playAudioElement(audio, loadSeq);
       }
+    } else {
+      setPlaybackState(State.Playing);
     }
   },
   pause: async () => {
+    loadSeq += 1;
     shouldPlay = false;
+    isLoadingSource = false;
     setPlaybackState(State.Paused);
     const audio = getAudio();
     if (audio) {
@@ -395,7 +491,9 @@ const TrackPlayer = {
     }
   },
   stop: async () => {
+    loadSeq += 1;
     shouldPlay = false;
+    isLoadingSource = false;
     if (hlsInstance) {
       hlsInstance.stopLoad();
     }

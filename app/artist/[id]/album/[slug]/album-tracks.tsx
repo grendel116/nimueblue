@@ -11,15 +11,21 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { usePlayer } from "@/state/PlayerContext";
-import { isSameTrack } from "@/state/player/trackUtils";
-import { audioTrackType, isTrackOwnedOrPreview, linkifyUrls, htmlToMarkdown } from "@/scripts/utils";
+import { isSameTrack, resolveStreamUrl } from "@/state/player/trackUtils";
+import {
+  audioTrackType,
+  isMirloTrack,
+  isTrackOwnedOrPreview,
+  linkifyUrls,
+  htmlToMarkdown,
+  trackStreamPath,
+} from "@/scripts/utils";
 import { useQuery } from "@tanstack/react-query";
 import { queryAlbum } from "@/queries/queries";
 import { resolveFeedSourceName } from "@/queries/chorus";
 import { fairplayerReleaseSlug } from "@/queries/fairplayer";
 import { openInBrowser } from "@/scripts/openInBrowser";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { API_ROOT } from "@/constants/api-root";
 import { API_KEY } from "@/constants/api-key";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import PlayPauseWrapper from "@/components/PlayPauseWrapper";
@@ -251,10 +257,13 @@ export default function AlbumTracks() {
       const resolvedAlbumId = resolvedAlbum.id || resolvedAlbum.trackGroupId;
 
       resolvedAlbum.tracks?.forEach((track) => {
-        const rawAudioUrl = track.audio?.url || track.url || "";
-        const streamUrl = /^(https?|file|content):\/|^blob:/.test(rawAudioUrl)
-          ? rawAudioUrl
-          : `${API_ROOT}${rawAudioUrl.startsWith("/") ? "" : "/"}${rawAudioUrl}`;
+        const rawAudioUrl =
+          track.audio?.url ||
+          track.url ||
+          (isMirloTrack(track) && typeof track.id === "number" && track.id > 0
+            ? trackStreamPath(track.id)
+            : "");
+        const streamUrl = resolveStreamUrl(rawAudioUrl);
         const trackSource =
           track.source ||
           resolvedAlbum.source ||

@@ -287,4 +287,31 @@ describe("Chorus Protocol parser & converter", () => {
     expect(balanced.some((a) => a.artist.name === "Fluffy Porcupine")).toBe(true);
     expect(balanced.some((a) => a.artist.name === "Monolalia")).toBe(true);
   });
+
+  test("rewrites mirlo.space stream URLs through API_ROOT on web", () => {
+    jest.isolateModules(() => {
+      const { Platform } = require("react-native");
+      const origPlatform = Platform.OS;
+      Object.defineProperty(Platform, "OS", { value: "web", configurable: true });
+      try {
+        const { chorusTrackToRNTrack: webConvert } = require("@/queries/chorus");
+        const artist = sampleFeed.children[0];
+        const album = artist.children![0];
+        const track = album.children![0];
+        const rnTrack = webConvert(
+          track,
+          album,
+          artist.name,
+          0,
+          album.images!.cover!.src,
+          sampleFeed.url,
+        );
+        expect(rnTrack.url).toBe(
+          "https://nimueblue-share.nimueblue.workers.dev/mirlo/v1/tracks/27376/stream/external/playlist.m3u8",
+        );
+      } finally {
+        Object.defineProperty(Platform, "OS", { value: origPlatform, configurable: true });
+      }
+    });
+  });
 });

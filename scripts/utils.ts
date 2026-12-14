@@ -144,6 +144,18 @@ export function resolveQualityArtworkSource(rawUrl?: string): { uri: string } | 
   return { uri: resolveArtworkUrl(rawUrl) };
 }
 
+export function resolveStreamUrl(rawAudio: string): string {
+  if (!rawAudio) return "";
+  if (API_ROOT && API_ROOT !== "/") {
+    const mirloMatch = rawAudio.match(/^https?:\/\/(?:api\.)?mirlo\.space(\/.*)$/i);
+    if (mirloMatch) return `${API_ROOT.replace(/\/$/, "")}${mirloMatch[1]}`;
+  }
+  if (/^(https?|file|content):\/|^blob:/.test(rawAudio)) return rawAudio;
+  const path = rawAudio.startsWith("/") ? rawAudio : `/${rawAudio}`;
+  if (API_ROOT && API_ROOT !== "/" && path.startsWith(`${API_ROOT}/`)) return path;
+  return `${API_ROOT}${path}`;
+}
+
 export function resolveArtworkUrl(rawUrl?: string): string {
   if (!rawUrl || typeof rawUrl !== "string") return "";
   const trimmed = rawUrl.trim();

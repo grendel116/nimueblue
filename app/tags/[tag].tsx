@@ -25,7 +25,7 @@ import { fetchFederatedChorusAlbums } from "@/queries/chorus";
 import { searchFairplayerAlbums } from "@/queries/fairplayer";
 import { searchFunkwhaleAlbums } from "@/queries/funkwhale";
 import { usePlayer } from "@/state/PlayerContext";
-import { API_ROOT } from "@/constants/api-root";
+import { resolveStreamUrl } from "@/state/player/trackUtils";
 import { API_KEY } from "@/constants/api-key";
 import { audioTrackType, coverSizes, trackStreamPath } from "@/scripts/utils";
 import { theme } from "@/constants/theme";
@@ -34,9 +34,7 @@ function toPlayableTrack(rawTrack: any, album: AlbumProps): RNTrack | undefined 
   if (!rawTrack?.id || !rawTrack?.title) return undefined;
   const rawAudioUrl =
     rawTrack?.audio?.url || rawTrack?.url || trackStreamPath(rawTrack.id);
-  const streamUrl = /^(https?|file):\/\//.test(rawAudioUrl)
-    ? rawAudioUrl
-    : `${API_ROOT}${rawAudioUrl.startsWith("/") ? "" : "/"}${rawAudioUrl}`;
+  const streamUrl = resolveStreamUrl(rawAudioUrl);
   const artwork =
     album.cover?.sizes?.[600] ||
     album.cover?.sizes?.[300] ||

@@ -2,7 +2,7 @@ import { keepPreviousData, queryOptions } from "@tanstack/react-query";
 import { API_ROOT } from "@/constants/api-root";
 import { API_KEY } from "@/constants/api-key";
 import { getListenerUserIdSync } from "@/scripts/listenerIdentity";
-import { audioTrackType, coverSizes, htmlToMarkdown } from "@/scripts/utils";
+import { audioTrackType, coverSizes, htmlToMarkdown, resolveStreamUrl } from "@/scripts/utils";
 import type {
   ChorusRoot,
   ChorusArtist,
@@ -132,10 +132,12 @@ export function chorusTrackToRNTrack(
   sourceUrl?: string,
 ): RNTrack {
   const media = track.media?.[0];
-  const rawStreamUrl = media?.src || track.url;
-  const streamUrl = rawStreamUrl.startsWith("http")
-    ? rawStreamUrl
-    : `${feedRootUrl.replace(/\/$/, "")}/${rawStreamUrl.replace(/^\//, "")}`;
+  const rawStreamUrl = media?.src || track.url || "";
+  const streamUrl = resolveStreamUrl(
+    rawStreamUrl.startsWith("http")
+      ? rawStreamUrl
+      : `${feedRootUrl.replace(/\/$/, "")}/${rawStreamUrl.replace(/^\//, "")}`,
+  );
 
   const trackId = toNumericId(track.id, `${album.name}-${track.name}-${index}`);
   const albumId = toNumericId(album.uid, `${artistName}-${album.name}`);

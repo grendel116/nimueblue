@@ -381,4 +381,46 @@ describe("saved song records", () => {
       { id: -4, title: "Secret Bonus Track", order: 3 },
     ]);
   });
+
+  it("keeps online stream playability when paired web music folder tracks lack active blob URLs", () => {
+    const onlineAlbum = {
+      id: 200,
+      title: "Mirlo Release",
+      artist: { name: "Test Artist" },
+      tracks: [
+        {
+          id: 501,
+          title: "Preview Song",
+          order: 1,
+          isPreview: true,
+          url: "https://nimueblue-share.nimueblue.workers.dev/mirlo/v1/tracks/501/stream/playlist.m3u8",
+          headers: { "mirlo-api-key": "key" },
+        },
+      ],
+    } as unknown as AlbumProps;
+
+    const unlinkedDownloads: DownloadedTrack[] = [
+      {
+        id: 501,
+        title: "Preview Song",
+        artist: "Test Artist",
+        albumTitle: "Mirlo Release",
+        order: 1,
+        duration: 180,
+        url: "",
+        path: "Test Artist/Mirlo Release/01.mp3",
+        downloadedAt: 1,
+        source: "mirlo",
+      },
+    ];
+
+    const savedAlbum = groupTracksIntoAlbums(unlinkedDownloads)[0];
+    const merged = mergeAlbumWithDownloads(onlineAlbum, savedAlbum, unlinkedDownloads);
+    expect(merged.tracks?.[0]).toMatchObject({
+      id: 501,
+      isPreview: true,
+      url: "https://nimueblue-share.nimueblue.workers.dev/mirlo/v1/tracks/501/stream/playlist.m3u8",
+      headers: { "mirlo-api-key": "key" },
+    });
+  });
 });

@@ -1,6 +1,12 @@
 import { TrackType } from "react-native-track-player";
-import { audioTrackType, decodeHtmlEntities, resolveArtworkUrl } from "@/scripts/utils";
-import { API_ROOT } from "@/constants/api-root";
+import {
+  audioTrackType,
+  decodeHtmlEntities,
+  isMirloTrack,
+  resolveArtworkUrl,
+  resolveStreamUrl,
+  trackStreamPath,
+} from "@/scripts/utils";
 import { API_KEY } from "@/constants/api-key";
 import { findDownload, nameKey, sameAlbum } from "@/scripts/downloadManager";
 
@@ -34,13 +40,7 @@ export function isSameTrack(a?: RNTrack | null, b?: RNTrack | null): boolean {
   return false;
 }
 
-export function resolveStreamUrl(rawAudio: string): string {
-  if (!rawAudio) return "";
-  if (/^(https?|file|content):\/|^blob:/.test(rawAudio)) return rawAudio;
-  const path = rawAudio.startsWith("/") ? rawAudio : `/${rawAudio}`;
-  if (API_ROOT && API_ROOT !== "/" && path.startsWith(`${API_ROOT}/`)) return path;
-  return `${API_ROOT}${path}`;
-}
+export { resolveStreamUrl };
 
 // Prepares any track for the player: absolute stream URL, API key header, artwork, and artist.
 // A song saved on the phone plays from its file instead of streaming
@@ -50,7 +50,16 @@ export function toPlayerTrack(
 ): RNTrack {
   const cover = t.trackGroup?.cover as any;
   const saved = findDownload(t);
-  const streamUrl = saved?.url ?? resolveStreamUrl(t.url || t.audio?.url || "");
+  const rawStream =
+    t.url ||
+    t.audio?.url ||
+    (isMirloTrack(t) && typeof t.id === "number" && t.id > 0 ? trackStreamPath(t.id) : "");
+  const resolvedUrl = resolveStreamUrl(rawStream);
+  const streamUrl =
+    saved?.url ??
+    (!API_KEY
+      ? resolvedUrl.replace("/stream/external/playlist.m3u8", "/stream/playlist.m3u8")
+      : resolvedUrl);
   const artwork = resolveArtworkUrl(
     saved?.artwork ||
       t.artwork ||
