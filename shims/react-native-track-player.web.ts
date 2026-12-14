@@ -80,6 +80,8 @@ let repeatMode: RepeatMode = RepeatMode.Off;
 const listeners = new Set<(event: any) => void>();
 let audioElement: HTMLAudioElement | null = null;
 let hlsInstance: Hls | null = null;
+let activeBlobUrl = "";
+let hlsFallbackController: AbortController | null = null;
 let latestProgress = {
   position: 0,
   duration: 0,
@@ -165,6 +167,16 @@ function getAudio(): HTMLAudioElement | null {
   if (typeof window === "undefined") return null;
   if (!audioElement) {
     audioElement = new Audio();
+    audioElement.preload = "auto";
+    if (
+      typeof document !== "undefined" &&
+      document.body &&
+      typeof HTMLElement !== "undefined" &&
+      audioElement instanceof HTMLElement
+    ) {
+      audioElement.style.display = "none";
+      document.body.appendChild(audioElement);
+    }
     audioElement.addEventListener("play", () => {
       if (!shouldPlay) {
         audioElement?.pause();
@@ -233,6 +245,163 @@ function destroyHls() {
   }
 }
 
+function cleanupSourceResources() {
+  destroyHls();
+  if (hlsFallbackController) {
+    hlsFallbackController.abort();
+    hlsFallbackController = null;
+  }
+  if (activeBlobUrl) {
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(activeBlobUrl);
+    }
+    activeBlobUrl = "";
+  }
+}
+
+export function extractAudioFromTs(data: Uint8Array): Uint8Array {
+  if (data.length < 188 || data[0] !== 0x47) return data;
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  let audioPid = -1;
+  for (let i = 0; i + 188 <= data.length; i += 188) {
+    if (data[i] !== 0x47) continue;
+    const pusi = (data[i + 1] & 0x40) !== 0;
+    const pid = ((data[i + 1] & 0x1f) << 8) | data[i + 2];
+    const afc = (data[i + 3] >> 4) & 3;
+    if ((afc & 1) === 0) continue;
+    let off = i + 4;
+    if (afc === 3) off += 1 + data[off];
+    if (off >= i + 188) continue;
+    if (audioPid === -1 && pusi && off + 4 <= i + 188) {
+      if (
+        data[off] === 0 &&
+        data[off + 1] === 0 &&
+        data[off + 2] === 1 &&
+        data[off + 3] >= 0xc0 &&
+        data[off + 3] <= 0xdf
+      ) {
+        audioPid = pid;
+      }
+    }
+    if (pid !== audioPid) continue;
+    if (
+      pusi &&
+      off + 9 <= i + 188 &&
+      data[off] === 0 &&
+      data[off + 1] === 0 &&
+      data[off + 2] === 1
+    ) {
+      off += 9 + data[off + 8];
+    }
+    if (off < i + 188) {
+      const slice = data.subarray(off, i + 188);
+      parts.push(slice);
+      total += slice.length;
+    }
+  }
+  if (total === 0) return data;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const part of parts) {
+    out.set(part, pos);
+    pos += part.length;
+  }
+  return out;
+}
+
+function supportsMseMp3(): boolean {
+  const ms = typeof window !== "undefined" ? (window as any).MediaSource : undefined;
+  if (!ms || typeof ms.isTypeSupported !== "function") return true;
+  return Boolean(
+    ms.isTypeSupported("audio/mpeg") || ms.isTypeSupported('audio/mp4; codecs="mp3"'),
+  );
+}
+
+async function loadHlsAsMp3Blob(
+  audio: HTMLAudioElement,
+  playlistUrl: string,
+  seq: number,
+  headers?: Record<string, string>,
+) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  hlsFallbackController = controller;
+  const headerEntries = normalizeHeaders(headers);
+  const fetchInit: RequestInit = {
+    ...(controller ? { signal: controller.signal } : {}),
+    ...(headerEntries.length > 0 ? { headers: Object.fromEntries(headerEntries) } : {}),
+  };
+
+  try {
+    let targetPlaylistUrl = playlistUrl;
+    let res = await fetch(targetPlaylistUrl, fetchInit);
+    if (!res.ok) throw new Error(`HLS playlist HTTP ${res.status}`);
+    let text = await res.text();
+    if (seq !== loadSeq) return;
+
+    const parseLines = (m3u8: string, base: string) =>
+      m3u8
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !line.startsWith("#"))
+        .map((line) => new URL(line, base).href);
+
+    let entries = parseLines(text, targetPlaylistUrl);
+    if (entries.length > 0 && entries[0].includes(".m3u8")) {
+      targetPlaylistUrl = entries[0];
+      res = await fetch(targetPlaylistUrl, fetchInit);
+      if (!res.ok) throw new Error(`HLS variant HTTP ${res.status}`);
+      text = await res.text();
+      if (seq !== loadSeq) return;
+      entries = parseLines(text, targetPlaylistUrl);
+    }
+    if (entries.length === 0) throw new Error("Empty HLS playlist");
+
+    const chunks = new Array<BlobPart>(entries.length);
+    let nextIdx = 0;
+    const workerCount = Math.min(6, entries.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIdx < entries.length) {
+          const idx = nextIdx++;
+          if (seq !== loadSeq) return;
+          const segRes = await fetch(entries[idx], fetchInit);
+          if (!segRes.ok) throw new Error(`HLS segment HTTP ${segRes.status}`);
+          const buf = await segRes.arrayBuffer();
+          if (seq !== loadSeq) return;
+          const extracted = extractAudioFromTs(new Uint8Array(buf));
+          chunks[idx] = extracted.buffer.slice(
+            extracted.byteOffset,
+            extracted.byteOffset + extracted.byteLength,
+          ) as ArrayBuffer;
+        }
+      }),
+    );
+    if (seq !== loadSeq) return;
+
+    const blob = new Blob(chunks, { type: "audio/mpeg" });
+    const blobUrl = URL.createObjectURL(blob);
+    activeBlobUrl = blobUrl;
+    audio.src = blobUrl;
+    if (shouldPlay) {
+      playAudioElement(audio, seq);
+    }
+  } catch (err: any) {
+    if (seq !== loadSeq || err?.name === "AbortError") return;
+    console.warn("[NimueBlue audio] HLS MP3 fallback failed:", err);
+    isLoadingSource = false;
+    shouldPlay = false;
+    setPlaybackState(State.Error);
+    emit(Event.PlaybackError, {
+      message: err instanceof Error ? err.message : String(err || "HLS playback failed"),
+    });
+  } finally {
+    if (hlsFallbackController === controller) {
+      hlsFallbackController = null;
+    }
+  }
+}
+
 function loadAudioSource(
   audio: HTMLAudioElement,
   url: string,
@@ -249,7 +418,7 @@ function loadAudioSource(
     shouldPlay = autoPlay;
   }
 
-  destroyHls();
+  cleanupSourceResources();
   loadedUrl = url;
 
   if (!url) {
@@ -261,10 +430,10 @@ function loadAudioSource(
   const isHls = url.includes(".m3u8");
 
   if (isHls) {
-    if (Hls.isSupported()) {
+    if (Hls.isSupported() && supportsMseMp3()) {
       const headerEntries = normalizeHeaders(headers);
       const instance = new Hls({
-        enableWorker: true,
+        enableWorker: false,
         ...(headerEntries.length > 0
           ? {
               xhrSetup: (xhr) => {
@@ -276,9 +445,8 @@ function loadAudioSource(
           : {}),
       });
       let networkRetries = 0;
+      let mediaRetries = 0;
       hlsInstance = instance;
-      instance.loadSource(url);
-      instance.attachMedia(audio);
       instance.on(Hls.Events.MANIFEST_PARSED, () => {
         if (hlsInstance === instance && shouldPlay) {
           playAudioElement(audio, seq);
@@ -287,6 +455,7 @@ function loadAudioSource(
       instance.on(Hls.Events.ERROR, (_event, data) => {
         if (hlsInstance !== instance) return;
         if (data.fatal) {
+          console.warn("[NimueBlue audio] HLS fatal error:", data.type, data.details);
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR:
               if (shouldPlay && networkRetries < 1) {
@@ -303,24 +472,32 @@ function loadAudioSource(
               }
               break;
             case Hls.ErrorTypes.MEDIA_ERROR:
-              instance.recoverMediaError();
+              if (shouldPlay && mediaRetries < 1) {
+                mediaRetries += 1;
+                instance.recoverMediaError();
+              } else {
+                destroyHls();
+                void loadHlsAsMp3Blob(audio, url, seq, headers);
+              }
               break;
             default:
               destroyHls();
-              audio.src = url;
-              if (shouldPlay) {
-                playAudioElement(audio, seq);
-              }
+              void loadHlsAsMp3Blob(audio, url, seq, headers);
               break;
           }
         }
       });
+      instance.loadSource(url);
+      instance.attachMedia(audio);
       return;
     } else if (audio.canPlayType("application/vnd.apple.mpegurl")) {
       audio.src = url;
       if (shouldPlay) {
         playAudioElement(audio, seq);
       }
+      return;
+    } else {
+      void loadHlsAsMp3Blob(audio, url, seq, headers);
       return;
     }
   }
@@ -376,7 +553,7 @@ const TrackPlayer = {
     loadedUrl = "";
     shouldPlay = false;
     isLoadingSource = false;
-    destroyHls();
+    cleanupSourceResources();
     const audio = getAudio();
     if (audio) {
       audio.pause();
@@ -435,7 +612,7 @@ const TrackPlayer = {
         loadSeq += 1;
         loadedUrl = "";
         isLoadingSource = false;
-        destroyHls();
+        cleanupSourceResources();
         if (audio) {
           audio.pause();
           audio.removeAttribute("src");
@@ -482,8 +659,16 @@ const TrackPlayer = {
   },
   pause: async () => {
     loadSeq += 1;
+    const wasLoading = isLoadingSource;
     shouldPlay = false;
     isLoadingSource = false;
+    if (hlsFallbackController) {
+      hlsFallbackController.abort();
+      hlsFallbackController = null;
+    }
+    if (wasLoading && !activeBlobUrl && !hlsInstance) {
+      loadedUrl = "";
+    }
     setPlaybackState(State.Paused);
     const audio = getAudio();
     if (audio) {
@@ -494,6 +679,10 @@ const TrackPlayer = {
     loadSeq += 1;
     shouldPlay = false;
     isLoadingSource = false;
+    if (hlsFallbackController) {
+      hlsFallbackController.abort();
+      hlsFallbackController = null;
+    }
     if (hlsInstance) {
       hlsInstance.stopLoad();
     }
